@@ -1,8 +1,9 @@
+import re
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import Table, text
+from sqlalchemy import Integer, Table, inspect, text
 
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
@@ -83,9 +84,35 @@ def migrate_sqlite_schema(target_engine) -> None:
                 raise RuntimeError(f"SQLite foreign key check failed after migration: {fk_errors}")
 
 
+def ensure_postgresql_schema(target_engine, schema_name: str) -> None:
+    """Ensures dedicated PostgreSQL schema exists and checks for incompatible pre-existing tables without modifying data."""
+    if target_engine.dialect.name != "postgresql":
+        return
+
+    schema = (schema_name or "").strip()
+    if schema and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
+        raise RuntimeError("Invalid RESQ_DB_SCHEMA identifier.")
+
+    effective_schema = schema or "public"
+    with target_engine.begin() as conn:
+        if schema:
+            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
+        inspector = inspect(conn)
+        if inspector.has_table("users", schema=effective_schema):
+            cols = {c["name"]: c for c in inspector.get_columns("users", schema=effective_schema)}
+            id_col = cols.get("id")
+            if id_col is not None and not isinstance(id_col["type"], Integer):
+                raise RuntimeError(
+                    f"Existing '{effective_schema}.users.id' has incompatible type "
+                    f"{id_col['type']!r}; use a dedicated RESQ_DB_SCHEMA (e.g. 'resq_ai')."
+                )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    get_settings().validate_runtime_security()
+    settings = get_settings()
+    settings.validate_runtime_security()
+    ensure_postgresql_schema(engine, settings.resq_db_schema)
     Base.metadata.create_all(bind=engine)
     migrate_sqlite_schema(engine)
     db = SessionLocal()

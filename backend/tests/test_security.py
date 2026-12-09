@@ -259,19 +259,23 @@ def test_cors_vercel_origin_and_wildcard_rejection(monkeypatch):
 
 
 def test_sqlite_directory_safety_and_postgresql_compatibility(tmp_path):
-    from sqlalchemy import text
+    import pytest
+    from sqlalchemy import Integer, String, text
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateTable
+    from app import config
     from app.database import Base, build_engine, normalize_database_url
-    from app.main import migrate_sqlite_schema
+    from app.main import ensure_postgresql_schema, migrate_sqlite_schema
 
     # 1. File-based SQLite creates missing parent directories & enforces PRAGMA foreign_keys
     nested_db = tmp_path / "persistent" / "nested" / "resq_test.db"
     assert not nested_db.parent.exists()
     sqlite_eng = build_engine(f"sqlite:///{nested_db}")
     assert nested_db.parent.exists()
+    assert sqlite_eng.get_execution_options().get("schema_translate_map") is None
     with sqlite_eng.connect() as conn:
         assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    ensure_postgresql_schema(sqlite_eng, "resq_ai")
     sqlite_eng.dispose()
 
     # 2. In-memory SQLite creates no directories on disk
@@ -279,7 +283,11 @@ def test_sqlite_directory_safety_and_postgresql_compatibility(tmp_path):
     assert mem_eng.dialect.name == "sqlite"
     mem_eng.dispose()
 
-    # 3. PostgreSQL URL normalization, pooling config, dialect-aware migration skip & DDL compilation
+    # 3. Schema identifier validation rejects unsafe names
+    with pytest.raises(ValueError, match="RESQ_DB_SCHEMA"):
+        config.Settings(_env_file=None, resq_db_schema="resq_ai; DROP TABLE users")
+
+    # 4. PostgreSQL URL normalization, pooling config, schema isolation, migration skip & DDL compilation
     assert (
         normalize_database_url("postgres://user:pass@ep-demo.neon.tech/neondb?sslmode=require")
         == "postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require"
@@ -291,14 +299,62 @@ def test_sqlite_directory_safety_and_postgresql_compatibility(tmp_path):
         assert pg_eng.pool._recycle == 300
         assert pg_eng.pool.size() == 5
         assert pg_eng.pool._max_overflow == 10
+        assert pg_eng.get_execution_options().get("schema_translate_map") == {None: "resq_ai"}
         # Must not attempt SQLite PRAGMA/sqlite_master queries on PostgreSQL engines
         migrate_sqlite_schema(pg_eng)
     finally:
         pg_eng.dispose()
 
-    # Verify all ORM tables compile clean PostgreSQL DDL without SQLite-only syntax errors
+    # 5. Verify all ORM foreign keys match their referenced PK types and compile clean PostgreSQL DDL in creation order
     pg_dialect = postgresql.dialect()
+    created_order = []
     for table in Base.metadata.sorted_tables:
         ddl = str(CreateTable(table).compile(dialect=pg_dialect))
         assert f"CREATE TABLE {table.name}" in ddl
         assert "AUTOINCREMENT" not in ddl.upper()
+        for fk in table.foreign_keys:
+            assert fk.column.table.name in created_order, (
+                f"{table.name} created before referenced {fk.column.table.name}"
+            )
+            assert isinstance(fk.parent.type, Integer)
+            assert isinstance(fk.column.type, Integer)
+            assert type(fk.parent.type) is type(fk.column.type)
+            assert fk.parent.type.compile(dialect=pg_dialect) == "INTEGER"
+            assert fk.column.type.compile(dialect=pg_dialect) == "INTEGER"
+        created_order.append(table.name)
+
+    # Verify schema-translated DDL targets resq_ai.<table_name> for user_sessions -> users
+    us_ddl = pg_dialect.ddl_compiler(
+        pg_dialect,
+        CreateTable(Base.metadata.tables["user_sessions"]),
+        schema_translate_map={None: "resq_ai"},
+    ).string
+    assert "CREATE TABLE __[SCHEMA__none].user_sessions" in us_ddl
+    assert "REFERENCES __[SCHEMA__none].users (id)" in us_ddl
+
+    # 6. Verify ensure_postgresql_schema issues CREATE SCHEMA and rejects incompatible public.users.id cleanly
+    from unittest.mock import MagicMock
+    import app.main as main_mod
+
+    executed_sql = []
+    mock_conn = MagicMock()
+    mock_conn.execute.side_effect = lambda stmt: executed_sql.append(str(stmt))
+    mock_pg = MagicMock()
+    mock_pg.dialect.name = "postgresql"
+    mock_pg.begin.return_value.__enter__.return_value = mock_conn
+    mock_pg.begin.return_value.__exit__.return_value = False
+
+    orig_inspect = main_mod.inspect
+    try:
+        fake_inspector = MagicMock()
+        fake_inspector.has_table.return_value = False
+        main_mod.inspect = lambda _conn: fake_inspector
+        ensure_postgresql_schema(mock_pg, "resq_ai")
+        assert any('CREATE SCHEMA IF NOT EXISTS "resq_ai"' in s for s in executed_sql)
+
+        fake_inspector.has_table.return_value = True
+        fake_inspector.get_columns.return_value = [{"name": "id", "type": String(36)}]
+        with pytest.raises(RuntimeError, match="incompatible type"):
+            ensure_postgresql_schema(mock_pg, "public")
+    finally:
+        main_mod.inspect = orig_inspect

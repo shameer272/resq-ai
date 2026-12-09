@@ -23,8 +23,9 @@ def _ensure_sqlite_directory(database_url: str) -> None:
         parent.mkdir(parents=True, exist_ok=True)
 
 
-def build_engine(database_url: str | None = None):
-    url = normalize_database_url(database_url or get_settings().resq_database_url)
+def build_engine(database_url: str | None = None, db_schema: str | None = None):
+    settings = get_settings()
+    url = normalize_database_url(database_url or settings.resq_database_url)
     is_sqlite = url.startswith("sqlite")
 
     if is_sqlite:
@@ -44,7 +45,7 @@ def build_engine(database_url: str | None = None):
 
         return eng
 
-    return create_engine(
+    eng = create_engine(
         url,
         pool_pre_ping=True,
         pool_recycle=300,
@@ -53,6 +54,10 @@ def build_engine(database_url: str | None = None):
         pool_timeout=30,
         future=True,
     )
+    schema = (settings.resq_db_schema if db_schema is None else db_schema).strip()
+    if schema:
+        eng = eng.execution_options(schema_translate_map={None: schema})
+    return eng
 
 
 engine = build_engine()

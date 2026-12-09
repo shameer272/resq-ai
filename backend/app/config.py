@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from typing import List, Literal
 from pydantic import field_validator
@@ -14,6 +15,7 @@ class Settings(BaseSettings):
     resq_env: str = "development"
     resq_secret_key: str = "resq-ai-dev-only-change-in-prod-min-32-chars"
     resq_database_url: str = "sqlite:///./resq_ai.db"
+    resq_db_schema: str = "resq_ai"
     resq_allowed_origins: str = (
         "http://localhost:3000,http://127.0.0.1:3000,https://frontend-nu-one-acqc2c386u.vercel.app"
     )
@@ -24,6 +26,16 @@ class Settings(BaseSettings):
     resq_api_rate_limit_per_min: int = 180
     resq_gemini_api_key: str = ""
     resq_gemini_model: str = "gemini-2.5-flash"
+
+    @field_validator("resq_db_schema", mode="before")
+    @classmethod
+    def validate_db_schema(cls, value: object) -> str:
+        if value is None:
+            return ""
+        s = str(value).strip()
+        if s and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", s):
+            raise ValueError("RESQ_DB_SCHEMA must be a valid SQL identifier.")
+        return s
 
     @field_validator("resq_cookie_samesite", mode="before")
     @classmethod
