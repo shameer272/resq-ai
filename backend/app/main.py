@@ -43,7 +43,7 @@ def _rebuild_sqlite_table(conn, table: Table, backup_name: str) -> None:
 
 def migrate_sqlite_schema(target_engine) -> None:
     """Applies safe additive/repair migrations for existing SQLite databases."""
-    if not str(target_engine.url).startswith("sqlite"):
+    if target_engine.dialect.name != "sqlite":
         return
 
     with target_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:

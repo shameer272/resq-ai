@@ -71,7 +71,7 @@ def login(
         key=SESSION_COOKIE_NAME,
         value=raw_token,
         httponly=True,
-        samesite="lax",
+        samesite=settings.resq_cookie_samesite,
         secure=settings.resq_cookie_secure,
         max_age=settings.resq_session_ttl_hours * 3600,
         path="/",
@@ -115,5 +115,12 @@ def logout(
         ip_address=get_client_ip(request),
     )
     db.commit()
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    settings = get_settings()
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite=settings.resq_cookie_samesite,
+        secure=settings.resq_cookie_secure,
+    )
     return {"message": "Logged out"}
